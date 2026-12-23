@@ -75,7 +75,10 @@ and its caps, so the UI hides what the engine cannot do.
   characters, `loopFunctionName`; two that come out the same get `_2`, `_3`). All connector tools while the total stays under 80, else only `connectors.call_tool`
   (lists and calls every tool). Dreamshift tool calls get no chat row (like Codex).
 - A failed tool (an error, invalid JSON arguments, an unknown tool) goes back to the model as `Error: …`; the turn goes
-  on. Stop ends a connector or Dreamshift tool call that hangs (the call races the abort).
+  on. Arguments that are no JSON object are kept in the session as `{}` (`keptCall`), and the error quotes what the model
+  sent: many servers parse the arguments of every earlier call again (vLLM, llama.cpp, LiteLLM), so a broken one would
+  fail each later request of the chat. `repair` does the same for sessions an older version saved. Stop ends a
+  connector or Dreamshift tool call that hangs (the call races the abort).
 
 ## Hooks and Bot levels (`server/loophooks.ts`)
 

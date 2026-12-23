@@ -153,14 +153,28 @@ export function takeBackMessage(file: string, message: string) {
   else fs.rmSync(file, { force: true });
 }
 
+/** A tool call as the conversation keeps it: arguments that are no JSON object become `{}`. Many servers parse the
+ *  arguments of every earlier call again (vLLM, llama.cpp, LiteLLM), so one call a model wrote badly would fail each
+ *  later request of the chat. */
+function keptCall(c: ToolCall): ToolCall {
+  try {
+    const args = JSON.parse(c.function.arguments) as unknown;
+    if (args && typeof args === 'object' && !Array.isArray(args)) return c;
+  } catch {
+    /* no JSON: kept without arguments */
+  }
+  return { ...c, function: { ...c.function, arguments: '{}' } };
+}
+
 /** Tool calls without a result (a turn cut off between steps): each gets one that says so, else the API refuses the
- *  conversation; empty answers without tool calls go. Pure. */
+ *  conversation; empty answers without tool calls go, and so do broken arguments an older version saved. Pure. */
 export function repair(messages: Msg[]): Msg[] {
   const out: Msg[] = [];
   for (let i = 0; i < messages.length; i++) {
-    const m = messages[i];
+    let m = messages[i];
     // An empty answer without tool calls (saved as content null by an older version): most APIs refuse it.
     if (m.role === 'assistant' && !m.tool_calls?.length && !m.content) continue;
+    if (m.role === 'assistant' && m.tool_calls?.length) m = { ...m, tool_calls: m.tool_calls.map(keptCall) };
     out.push(m);
     if (m.role !== 'assistant' || !m.tool_calls?.length) continue;
     const answered = new Set<string>();
@@ -894,7 +908,7 @@ export async function runLoop(o: LoopOptions, message: string, sessionId: string
     // (servers that do not know the field may refuse it).
     const reasoning = ans.reasoningDetails.length ? { reasoning_details: ans.reasoningDetails } : {};
     // An empty answer without tool calls is not kept: APIs refuse an assistant message without content.
-    if (toolCalls.length) s.messages.push({ role: 'assistant', content: ans.content || null, tool_calls: toolCalls, ...reasoning });
+    if (toolCalls.length) s.messages.push({ role: 'assistant', content: ans.content || null, tool_calls: toolCalls.map(keptCall), ...reasoning });
     else if (ans.content) s.messages.push({ role: 'assistant', content: ans.content, ...reasoning });
     save();
     const thought = thoughtText(ans);
@@ -943,7 +957,7 @@ export async function runLoop(o: LoopOptions, message: string, sessionId: string
         else result = { text: `There is no tool "${name}". Use one of: ${[...builtinNames, ...ext.keys()].join(', ')}.`, isError: true };
       } catch (e) {
         if (!started) o.onTool?.(c.id, display, args);
-        result = { text: e instanceof SyntaxError ? `The arguments are not valid JSON (${e.message}). Call the tool again with a JSON object.` : `Error: ${(e as Error).message}`, isError: true };
+        result = { text: e instanceof SyntaxError ? `The arguments are not valid JSON (${e.message}). Call the tool again with a JSON object. You sent: ${clip(c.function.arguments, 2000)}` : `Error: ${(e as Error).message}`, isError: true };
       }
       o.onTool?.(c.id, display, args, result);
       s.messages.push({ role: 'tool', tool_call_id: c.id, content: cut(result.isError ? `Error: ${result.text}` : result.text) });
