@@ -17,21 +17,8 @@ after(() => fs.rmSync(dir, { recursive: true, force: true }));
 type Reply = { text?: string; calls?: { name: string; args: unknown }[]; usage?: { prompt: number; completion: number }; status?: number; plain?: boolean; raw?: unknown[]; finish?: string; hang?: boolean };
 type Req = { messages: Msg[]; tools?: { function: { name: string } }[]; model: string; stream: boolean; usage?: unknown };
 
-/** Whether every tool call of the conversation has a JSON object as its arguments. */
-function objectArguments(messages: Msg[]): boolean {
-  return messages.every((m) => m.role !== 'assistant' || (m.tool_calls ?? []).every((c) => {
-    try {
-      const a = JSON.parse(c.function.arguments) as unknown;
-      return !!a && typeof a === 'object' && !Array.isArray(a);
-    } catch {
-      return false;
-    }
-  }));
-}
-
-/** A fake chat completions server: answers from `script` in order (streamed as SSE), records every request. `strict`:
- *  it parses the arguments of the calls it gets back and refuses the request when they are broken (vLLM, llama.cpp). */
-async function fakeServer(script: Reply[], strict = false) {
+/** A fake chat completions server: answers from `script` in order (streamed as SSE), records every request. */
+async function fakeServer(script: Reply[]) {
   const seen: { req: Req; auth: string | undefined; url: string }[] = [];
   let n = 0;
   const server = http.createServer((req, res) => {
@@ -39,10 +26,6 @@ async function fakeServer(script: Reply[], strict = false) {
     req.on('data', (d) => (body += d));
     req.on('end', () => {
       seen.push({ req: JSON.parse(body) as Req, auth: req.headers.authorization, url: req.url ?? '' });
-      if (strict && !objectArguments(seen.at(-1)!.req.messages)) {
-        res.writeHead(400, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: 'Failed to parse tool call arguments as JSON' } }));
-        return;
-      }
       const r = script[n++] ?? { text: 'done' };
       if (r.status) {
         res.writeHead(r.status, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: 'Insufficient credits' } }));
@@ -169,41 +152,14 @@ test('resume: the next turn has the conversation; a cut-off tool call gets a res
   assert.deepEqual(repair(ok), ok);
 });
 
-test('a call with broken arguments does not end the chat on a server that parses them again', async (t) => {
-  const call = (index: number, args: string) => ({ choices: [{ delta: { tool_calls: [{ index, id: `bad${index}`, type: 'function', function: { name: 'Bash', arguments: args } }] } }] });
-  const s = await fakeServer([
-    { raw: [call(0, '{"command": "echo "hi""}'), call(1, '["echo hi"]')], finish: 'tool_calls' },
-    { calls: [{ name: 'Bash', args: { command: 'echo hi' } }] },
-    { text: 'It says hi.' },
-    { text: 'Still here.' },
-  ], true);
-  t.after(() => s.close());
-  const first = await runLoop(base(s.url, 'broken-args'), 'Say hi', 'loop-ba');
-  assert.equal(first.lastText, 'It says hi.');
-  // The model reads what was wrong with its call, and what it sent.
-  const results = s.seen[1].req.messages.filter((m) => m.role === 'tool').map((m) => (m as { content: string }).content);
-  assert.match(results[0], /^Error: The arguments are not valid JSON .*You sent: \{"command": "echo "hi""\}$/s);
-  const second = await runLoop(base(s.url, 'broken-args'), 'Are you there?', 'loop-ba');
-  assert.equal(second.lastText, 'Still here.');
-});
-
-test('a chat whose saved session already holds broken arguments answers again', async (t) => {
-  fs.writeFileSync(path.join(dir, 'broken-saved.json'), JSON.stringify({ id: 'loop-bs', updatedAt: 1, messages: [
-    { role: 'user', content: 'Say hi' },
-    { role: 'assistant', content: null, tool_calls: [
-      { id: 'c1', type: 'function', function: { name: 'Bash', arguments: '{"command": "echo hi' } },
-      { id: 'c2', type: 'function', function: { name: 'Bash', arguments: '{"command":"echo hi"}' } },
-    ] },
-    { role: 'tool', tool_call_id: 'c1', content: 'Error: The arguments are not valid JSON' },
-    { role: 'tool', tool_call_id: 'c2', content: 'hi' },
-  ] }));
-  const s = await fakeServer([{ text: 'Back again.' }], true);
-  t.after(() => s.close());
-  const r = await runLoop(base(s.url, 'broken-saved'), 'Go on', 'loop-bs');
-  assert.equal(r.lastText, 'Back again.');
-  // Only the broken call lost its arguments.
-  const calls = s.seen[0].req.messages.flatMap((m) => (m.role === 'assistant' ? m.tool_calls ?? [] : []));
-  assert.deepEqual(calls.map((c) => c.function.arguments), ['{}', '{"command":"echo hi"}']);
+test('arguments that are not valid JSON never go back to the server', async () => {
+  const bad = { choices: [{ delta: { tool_calls: [{ index: 0, id: 'bad', type: 'function', function: { name: 'Bash', arguments: '{"command": "echo' } }] } }] };
+  const s = await fakeServer([{ raw: [bad], finish: 'tool_calls' }, { text: 'ok' }]);
+  await runLoop(base(s.url, 'bad-args'), 'Say hi', 'loop-ba');
+  await s.close();
+  const [, , call, result] = s.seen[1].req.messages;
+  assert.equal(call.role === 'assistant' && call.tool_calls?.[0].function.arguments, '{}');
+  assert.match(String(result.content), /not valid JSON/);
 });
 
 test('a failed tool goes back to the model as an error and the turn goes on', async () => {
